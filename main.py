@@ -12,19 +12,24 @@ load_dotenv()
 bot_token = os.getenv("Telegram_Bot_Token")
 BACKEND_API_URL = os.getenv("BACKEND_API_URL", "http://localhost:3000/api/v1").rstrip("/")
 SUPERADMIN_EMAIL = os.getenv("SUPERADMIN_EMAIL", "admin@plts.com")
-SUPERADMIN_PASSWORD = os.getenv("SUPERADMIN_PASSWORD", "Admin@PLTS2026!")
+SUPERADMIN_PASSWORD = os.getenv("SUPERADMIN_PASSWORD", "")
+# Kunci untuk endpoint internal backend: daftar subscriber dan catatan pengiriman alert
+SERVICE_API_KEY = os.getenv("SERVICE_API_KEY", "")
 
 if not bot_token:
     raise ValueError("Telegram_Bot_Token belum diatur di file .env!")
+if not SERVICE_API_KEY:
+    raise ValueError("SERVICE_API_KEY belum diatur di file .env!")
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", 
     level=logging.INFO
 )
+# httpx mencatat URL lengkap yang memuat token bot; jangan sampai masuk log
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
-SUBSCRIBED_CHAT_IDS = set()
 CACHED_JWT_TOKEN = None
-SENT_ALERT_IDS = set()
+SERVICE_HEADERS = {"X-Service-Key": SERVICE_API_KEY}
 
 #HELPER AUTENTIKASI JWT KE BACKEND 
 def get_jwt_token(force_refresh: bool = False):
@@ -65,6 +70,18 @@ def api_get(endpoint: str, params: dict = None):
         return res
     except Exception as e:
         logging.warning(f"Request ke {endpoint} gagal: {e}")
+        return None
+
+#ENDPOINT INTERNAL (subscriber & pengiriman alert disimpan di backend, bukan di memori)
+def internal(method: str, endpoint: str, **kwargs):
+    try:
+        res = requests.request(method, f"{BACKEND_API_URL}/internal{endpoint}", headers=SERVICE_HEADERS, timeout=10, **kwargs)
+        if res.status_code >= 400:
+            logging.error(f"Internal {method} {endpoint} gagal ({res.status_code}): {res.text}")
+            return None
+        return res.json()
+    except Exception as e:
+        logging.warning(f"Internal {method} {endpoint} gagal: {e}")
         return None
 
 #FETCH DATA REALTIME (/telemetry/latest) 
@@ -114,16 +131,17 @@ def get_status_keyboard():
 #COMMAND HANDLERS 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    SUBSCRIBED_CHAT_IDS.add(update.effective_chat.id)
+    registered = internal("PUT", f"/telegram/subscribers/{update.effective_chat.id}", json={"username": user.username})
 
     welcome_text = (
         f"Hello, {user.first_name}! 👋\n\n"
         f"Welcome to PLTS PMLD Monitoring Bot ☀️⚡\n"
-        f"Your chat is now registered for automated system alerts.\n\n"
+        + ("Your chat is now registered for automated system alerts.\n\n" if registered else "⚠️ Failed to register for alerts, backend is unreachable. Try /start again later.\n\n") +
         f"📌 Available Commands:\n"
         f"• /status - Check real-time metrics (Panel, Load, Battery)\n"
         f"• /export - Download telemetry history report (.csv)\n"
-        f"• /help - Usage guide & system documentation\n\n"
+        f"• /help - Usage guide & system documentation\n"
+        f"• /stop - Stop receiving automated alerts\n\n"
         f"Use the menu button [/] next to the chat box for quick access."
     )
     await update.message.reply_text(welcome_text)
@@ -143,13 +161,17 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     await update.message.reply_text(help_text)
 
+async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if internal("DELETE", f"/telegram/subscribers/{update.effective_chat.id}") is None:
+        await update.message.reply_text("❌ Failed to unsubscribe, backend is unreachable. Try again later.")
+        return
+    await update.message.reply_text("🔕 You will no longer receive automated alerts. Use /start to subscribe again.")
+
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    SUBSCRIBED_CHAT_IDS.add(update.effective_chat.id)
     text = "PLTS PMLD Telemetry Menu\nSelect the parameter category you want to check:"
     await update.message.reply_text(text, reply_markup=get_status_keyboard())
 
 async def export_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    SUBSCRIBED_CHAT_IDS.add(update.effective_chat.id)
     wait_msg = await update.message.reply_text("⏳ Downloading CSV report from server...")
     
     csv_file, status_msg = fetch_csv_report()
@@ -169,7 +191,6 @@ async def export_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def button_click_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    SUBSCRIBED_CHAT_IDS.add(query.message.chat_id)
     
     choice = query.data
 
@@ -260,49 +281,43 @@ async def button_click_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         reply_markup=get_status_keyboard()
     )
 
-#CHECK ALERTS LOG (/alerts/log)
+#KIRIM ALERT BARU (backend mencatat alert mana yang sudah dikirim, jadi aman saat bot restart)
+ALERT_UNITS = {
+    "baterai.voltage": "V",
+    "baterai.voltage_high": "V",
+    "baterai.discharge_current": "mA",
+    "beban.current": "mA",
+    "device.offline": "min",
+}
+
 async def check_system_alerts(context: ContextTypes.DEFAULT_TYPE):
-    if not SUBSCRIBED_CHAT_IDS:
+    pending = internal("GET", "/alerts/undelivered", params={"limit": 20})
+    if not pending or not pending.get("data"):
+        return
+    subscribers = internal("GET", "/telegram/subscribers")
+    if not subscribers or not subscribers.get("data"):
         return
 
-    res = api_get("/alerts/log", params={"limit": 5})
-    if not res or res.status_code != 200:
-        return
-
-    body = res.json()
-    alerts = body.get("data", {}).get("alerts", [])
-
-    if not SENT_ALERT_IDS and alerts:
-        for item in alerts:
-            if item.get("id"):
-                SENT_ALERT_IDS.add(item["id"])
-        return
-
-    for item in reversed(alerts):
-        alert_id = item.get("id")
-        if not alert_id or alert_id in SENT_ALERT_IDS:
-            continue
-
-        SENT_ALERT_IDS.add(alert_id)
+    for item in pending["data"]:
         level = str(item.get("level", "warning")).upper()
         metric = item.get("metric", "-")
-        value = item.get("value", "-")
-        threshold = item.get("threshold", "-")
-        message = item.get("message", "Parameter exceeded safe threshold.")
-
+        unit = ALERT_UNITS.get(metric, "")
         alert_msg = (
             f"🚨 PLTS {level} ALERT 🚨\n\n"
             f"• Metric    : {metric}\n"
-            f"• Value     : {value} (Limit: {threshold})\n"
-            f"• Info      : {message}\n\n"
+            f"• Value     : {item.get('value', '-')} {unit} (Limit: {item.get('threshold', '-')} {unit})\n"
+            f"• Info      : {item.get('message', 'Parameter exceeded safe threshold.')}\n\n"
             "Use /status to check real-time system metrics."
         )
-
-        for chat_id in list(SUBSCRIBED_CHAT_IDS):
+        for sub in subscribers["data"]:
+            chat_id = sub["chat_id"]
+            report = {"alert_id": item["id"], "chat_id": chat_id, "status": "delivered"}
             try:
                 await context.bot.send_message(chat_id=chat_id, text=alert_msg)
             except Exception as e:
                 logging.error(f"Failed to send alert to {chat_id}: {e}")
+                report.update(status="failed", error_message=str(e)[:255])
+            internal("POST", "/alerts/deliveries", json=report)
 
 #MAIN PROGRAM 
 if __name__ == "__main__":
@@ -314,6 +329,7 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CommandHandler("export", export_command))
+    app.add_handler(CommandHandler("stop", stop_command))
     app.add_handler(CallbackQueryHandler(button_click_handler))
     
     if app.job_queue:
