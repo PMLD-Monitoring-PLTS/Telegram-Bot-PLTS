@@ -1,11 +1,13 @@
 import os
+import re
 import io
 import html
 import logging
 import requests
 from datetime import datetime, time, timedelta, timezone
 from dotenv import load_dotenv
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
+from telegram import BotCommand, Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
+from telegram.error import NetworkError
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes
 
 load_dotenv()
@@ -20,6 +22,9 @@ SERVICE_API_KEY = os.getenv("SERVICE_API_KEY", "")
 RENDERER_URL = os.getenv("RENDERER_URL", "http://localhost:4000").rstrip("/")
 # Alamat publik dashboard; kosong = tombol "Buka dashboard" tidak ditampilkan (link localhost tidak bisa dibuka dari HP)
 DASHBOARD_URL = os.getenv("DASHBOARD_URL", "").rstrip("/")
+# Chat tim pengelola (dipisah koma). Siapa pun boleh /start dan menerima alert, tapi ekspor CSV
+# dan "Tandai dilihat" hanya untuk tim, karena bot memakai akun admin ke backend.
+TEAM_CHAT_IDS = {int(x) for x in os.getenv("TELEGRAM_ADMIN_CHAT_IDS", "").replace(" ", "").split(",") if x.lstrip("-").isdigit()}
 WIB = timezone(timedelta(hours=7))
 DAILY_REPORT_AT = time(18, 30, tzinfo=WIB)
 
@@ -34,6 +39,9 @@ logging.basicConfig(
 )
 # httpx mencatat URL lengkap yang memuat token bot; jangan sampai masuk log
 logging.getLogger("httpx").setLevel(logging.WARNING)
+# Job cek alert jalan tiap 30 detik; log INFO-nya hanya bising
+logging.getLogger("apscheduler").setLevel(logging.WARNING)
+logger = logging.getLogger("solarpulse")
 
 CACHED_JWT_TOKEN = None
 SERVICE_HEADERS = {"X-Service-Key": SERVICE_API_KEY}
@@ -228,7 +236,18 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_daily_report(context, [update.effective_chat.id])
 
+def is_team(update: Update) -> bool:
+    user, chat = update.effective_user, update.effective_chat
+    return (user is not None and user.id in TEAM_CHAT_IDS) or (chat is not None and chat.id in TEAM_CHAT_IDS)
+
+
+TEAM_ONLY = "🔒 Hanya tim pengelola PLTS yang bisa melakukan ini."
+
+
 async def export_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_team(update):
+        await update.message.reply_text(TEAM_ONLY)
+        return
     wait_msg = await update.message.reply_text("⏳ Mengunduh CSV dari server...")
     csv_file, status_msg = fetch_csv_report()
     if not csv_file:
@@ -255,21 +274,34 @@ async def button_click_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if choice.startswith("ack:"):
+        if not is_team(update):
+            await query.answer(TEAM_ONLY, show_alert=True)
+            return
         alert_id = choice.split(":", 1)[1]
-        res = api_post(f"/alerts/log/{alert_id}/ack")
-        if not res or res.status_code != 200:
+        if not re.fullmatch(r"alrt_\d+", alert_id):
+            await query.answer()
+            return
+        # Nama Telegram orang yang menekan tombol dicatat di backend (dashboard menampilkannya)
+        tapper = query.from_user
+        name = tapper.full_name or (f"@{tapper.username}" if tapper.username else "Telegram")
+        res = internal("POST", f"/alerts/{alert_id}/ack", json={"name": name})
+        if not res:
             await query.answer("Gagal menandai, coba lagi", show_alert=True)
             return
-        item = res.json().get("data", {})
-        who = html.escape(str(item.get("acknowledged_by") or "-"))
+        item = res.get("data", {})
+        who = html.escape(item.get("acknowledged_by") or name)
         when = datetime.now(WIB).strftime("%H.%M")
         caption = (query.message.caption_html or "") + f"\n\n✅ Dilihat oleh {who} pukul {when} WIB"
         # Tombol "Tandai dilihat" dihapus, tombol lain tetap
-        rows = [[b for b in row if not (b.callback_data or "").startswith("ack:")] for row in query.message.reply_markup.inline_keyboard]
+        keyboard = query.message.reply_markup.inline_keyboard if query.message.reply_markup else []
+        rows = [[b for b in row if not (b.callback_data or "").startswith("ack:")] for row in keyboard]
         await query.edit_message_caption(caption=caption, parse_mode="HTML", reply_markup=InlineKeyboardMarkup([r for r in rows if r]))
         await query.answer("Ditandai dilihat")
         return
 
+    if choice == "export_csv" and not is_team(update):
+        await query.answer(TEAM_ONLY, show_alert=True)
+        return
     await query.answer()
     if choice == "export_csv":
         await query.message.reply_text("⏳ Mengunduh CSV dari server...")
@@ -363,6 +395,26 @@ async def send_daily_report(context: ContextTypes.DEFAULT_TYPE, chat_ids=None):
         except Exception as e:
             logging.error(f"Failed to send report to {chat_id}: {e}")
 
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    # Internet putus sesaat: polling pulih sendiri, cukup satu baris log tanpa traceback
+    if isinstance(context.error, NetworkError):
+        logger.warning("Koneksi ke Telegram gagal sementara: %s", context.error)
+        return
+    logger.error("Error tak tertangani", exc_info=context.error)
+
+
+async def set_commands(app):
+    # Menu "/" di Telegram; menimpa daftar lama dari BotFather setiap bot start
+    await app.bot.set_my_commands([
+        BotCommand("status", "Kondisi PLTS sekarang (gambar)"),
+        BotCommand("laporan", "Laporan energi hari ini"),
+        BotCommand("export", "Unduh riwayat 7 hari (.csv)"),
+        BotCommand("help", "Panduan"),
+        BotCommand("start", "Daftar notifikasi"),
+        BotCommand("stop", "Berhenti menerima notifikasi"),
+    ])
+
+
 async def daily_report_job(context: ContextTypes.DEFAULT_TYPE):
     await send_daily_report(context)
 
@@ -370,7 +422,7 @@ async def daily_report_job(context: ContextTypes.DEFAULT_TYPE):
 if __name__ == "__main__":
     print("Starting PLTS Monitoring Telegram Bot...")
 
-    app = ApplicationBuilder().token(bot_token).build()
+    app = ApplicationBuilder().token(bot_token).post_init(set_commands).build()
 
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("help", help_command))
@@ -379,9 +431,10 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("export", export_command))
     app.add_handler(CommandHandler("stop", stop_command))
     app.add_handler(CallbackQueryHandler(button_click_handler))
+    app.add_error_handler(error_handler)
 
     if app.job_queue:
-        app.job_queue.run_repeating(check_system_alerts, interval=30, first=10)
+        app.job_queue.run_repeating(check_system_alerts, interval=10, first=10)
         app.job_queue.run_daily(daily_report_job, time=DAILY_REPORT_AT)
 
     app.run_polling()
